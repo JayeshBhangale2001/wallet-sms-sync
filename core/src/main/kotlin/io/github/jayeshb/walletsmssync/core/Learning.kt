@@ -9,7 +9,8 @@ import java.util.Locale
 
 object FinancialMessages {
     fun normalize(body: String) = body.replace(Regex("\\s+"), " ").trim()
-    fun merchantKey(value: String) = normalize(value).lowercase(Locale.ROOT)
+    fun merchantKey(value: String): String = normalize(value).lowercase(Locale.ROOT)
+        .replace(Regex("[^a-z0-9]+"), " ").trim().replace(Regex(" +"), " ")
     private val nonTransaction = Regex(
         "(?i)\\b(?:OTP|verification code|one.time password)\\b|(?:used|utilised) \\d+% of (?:the |your )?limit|" +
             "^(?:wrong mPIN|eStatement|statement|payment due|payment alert|reward points|autopay (?:active|failed)|mandate set|" +
@@ -27,12 +28,24 @@ object FinancialMessages {
     fun referenceIdentity(t: Transaction): String? = if(t.accountKey != null && t.reference != null && t.amount != null)
         hash("${t.accountKey}|${t.reference.uppercase(Locale.ROOT)}|${t.amount.toBigDecimalOrNull()?.stripTrailingZeros()?.toPlainString()}|${if(t.isOutgoing()) "OUT" else "IN"}") else null
     fun Transaction.isOutgoing(): Boolean = outgoing ?: (kind !in setOf(Kind.INCOME, Kind.REPAYMENT))
-    fun eligible(body: String): Boolean {
+    private val transactionWords = Regex(
+        "(?i)\\b(?:spent|spend|sent|send|credited|credit|debited|debit|received|receive|paid|pay|payments?|refunds?|refunded|transferred|transfer|withdrawn|withdrawal|purchase|purchased|used|utilised|utilized|charged|charges?|txn|transaction)\\b")
+    private val currencyAmount = Regex(
+        "(?i)(?:INR|Rs\\.?|₹)\\s*[0-9]|\\b[0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?\\s*(?:INR|Rs\\.?|₹)\\b")
+    /**
+     * Broad capture gate for Review: any sender/format carrying a currency amount plus
+     * transaction wording. Capture only ever creates an UNKNOWN Review item downstream,
+     * so a false positive costs one Ignore tap while a false negative loses the SMS
+     * forever. OTPs, declines, reminders, statements and balance/limit-only alerts stay
+     * excluded via [ignored] and because they carry no transaction wording.
+     */
+    fun capturable(body: String): Boolean {
         val s = normalize(body)
-        return s.length <= 2000 && !ignored(s) &&
-            Regex("(?i)(?:INR|Rs\\.?|₹)\\s*[0-9]").containsMatchIn(s) &&
-            Regex("(?i)\\b(?:spent|sent|credited|debited|received|paid|payment|refund|transferred|withdrawn)\\b|^autopay \\(e-mandate\\) success").containsMatchIn(s)
+        return s.length <= 4000 && !ignored(s) && currencyAmount.containsMatchIn(s) &&
+            (transactionWords.containsMatchIn(s) || Regex("(?i)^autopay \\(e-mandate\\) success").containsMatchIn(s))
     }
+    /** Cloud-AI gate: same evidence as [capturable], capped at the prompt length limit. */
+    fun eligible(body: String): Boolean = normalize(body).length <= 2000 && capturable(body)
 }
 
 data class AiAdvice(val transaction: Transaction, val sourceAccountId: String?, val categoryId: String?, val reason: String,
@@ -49,7 +62,16 @@ object AdviceValidator {
         val amount = if (baseline.amount != null) baseline.amount else field("amount")?.let { value ->
             val n = value.replace(",", "").toBigDecimalOrNull()
             require(n != null && n.signum() > 0 && n.scale() <= 2) { "Invalid AI amount" }
-            require(Regex("(?<![0-9,])(?<![0-9]\\.)[0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?(?![0-9,]|\\.[0-9])").findAll(s).any { sameAmount(it.value.replace(",", ""), n.toPlainString()) }) { "AI amount missing from SMS" }
+            val hits = Regex("(?<![0-9,])(?<![0-9]\\.)[0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?(?![0-9,]|\\.[0-9])").findAll(s)
+                .filter { sameAmount(it.value.replace(",", ""), n.toPlainString()) }.toList()
+            require(hits.isNotEmpty()) { "AI amount missing from SMS" }
+            // A balance/limit figure that merely appears in the SMS is never a transaction amount.
+            val balanceWords = Regex("(?i)\\b(?:bal|balance|available|limit|outstanding|due)\\b")
+            require(hits.any { hit ->
+                val before = s.substring(maxOf(0, hit.range.first - 40), hit.range.first)
+                val after = s.substring(hit.range.last + 1, minOf(s.length, hit.range.last + 25))
+                !balanceWords.containsMatchIn(before) && !balanceWords.containsMatchIn(after)
+            }) { "AI amount is only shown as a balance or limit" }
             n.toPlainString()
         }
         val account = baseline.accountKey ?: field("accountKey")?.let { value ->
@@ -103,33 +125,59 @@ object DateEvidence {
 data class TemplateSpec(val expression: String, val example: String, val bank: String, val accountType: String, val dateFormat: String, val kind: Kind)
 object TemplateLearning {
     private val money = "[0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?"
-    fun compile(body: String, reviewed: Transaction, zone: ZoneId = ZoneId.systemDefault()): TemplateSpec? = runCatching {
+    enum class Failure(val label: String) {
+        INVALID_REVIEWED_FIELDS("reviewed fields are incomplete"),
+        AMOUNT_NOT_UNIQUE("amount appears more than once or not at all"),
+        SUFFIX_NOT_UNIQUE("account suffix appears more than once or not at all"),
+        MERCHANT_NOT_UNIQUE("merchant is missing or appears more than once"),
+        DATE_NOT_FOUND("no written date matches the reviewed time"),
+        REFERENCE_NOT_UNIQUE("reference appears more than once or not at all"),
+        BANK_IN_VARIABLE_FIELD("bank name only appears inside a variable field"),
+        OVERLAPPING_FIELDS("reviewed fields overlap"),
+        ROUND_TRIP_MISMATCH("template does not reproduce the reviewed fields")
+    }
+    data class Compilation(val spec: TemplateSpec?, val failure: Failure?)
+    private class FailureException(val failure: Failure) : Exception(failure.name)
+    private fun fail(failure: Failure): Nothing = throw FailureException(failure)
+
+    fun compile(body: String, reviewed: Transaction, zone: ZoneId = ZoneId.systemDefault()): TemplateSpec? =
+        compileDetailed(body, reviewed, zone).spec
+
+    fun compileDetailed(body: String, reviewed: Transaction, zone: ZoneId = ZoneId.systemDefault()): Compilation = try {
         val s = FinancialMessages.normalize(body)
-        require(s.length <= 2000 && reviewed.kind in setOf(Kind.EXPENSE, Kind.INCOME, Kind.TRANSFER))
-        val key = requireNotNull(reviewed.accountKey)
-        require(Regex("[A-Z][A-Z0-9]{1,23}:(?:CARD|ACCOUNT):[0-9]{4}").matches(key))
-        require(s.contains(key.substringBefore(':'), true))
+        if (s.length > 2000 || reviewed.kind !in setOf(Kind.EXPENSE, Kind.INCOME, Kind.TRANSFER)) fail(Failure.INVALID_REVIEWED_FIELDS)
+        val key = reviewed.accountKey ?: fail(Failure.INVALID_REVIEWED_FIELDS)
+        if (!Regex("[A-Z][A-Z0-9]{1,23}:(?:CARD|ACCOUNT):[0-9]{4}").matches(key)) fail(Failure.INVALID_REVIEWED_FIELDS)
+        if (!s.contains(key.substringBefore(':'), true)) fail(Failure.INVALID_REVIEWED_FIELDS)
         data class Slot(val start: Int, val end: Int, val name: String, val pattern: String)
         val slots = mutableListOf<Slot>()
-        fun addLiteral(value: String, name: String, pattern: String) {
+        fun addLiteral(value: String, name: String, pattern: String, failure: Failure) {
             val hits = Regex(Regex.escape(value), RegexOption.IGNORE_CASE).findAll(s).toList()
-            require(hits.size == 1)
+            if (hits.size != 1) fail(failure)
             slots += Slot(hits.single().range.first, hits.single().range.last + 1, name, pattern)
         }
         val amounts = Regex("(?<![0-9,])(?<![0-9]\\.)$money(?![0-9,]|\\.[0-9])").findAll(s).filter { sameAmount(it.value.replace(",", ""), reviewed.amount) }.toList()
-        require(amounts.size == 1)
+        if (amounts.size != 1) fail(Failure.AMOUNT_NOT_UNIQUE)
         val a = amounts.single(); slots += Slot(a.range.first, a.range.last + 1, "amount", money)
-        addLiteral(key.takeLast(4), "suffix", "[0-9]{4}")
-        addLiteral(requireNotNull(reviewed.merchant), "merchant", ".{1,120}?")
-        val date = requireNotNull(DateEvidence.find(s, reviewed.occurredAt, zone))
-        addLiteral(date.first, "date", requireNotNull(DateEvidence.formats[date.second]))
-        reviewed.reference?.let { addLiteral(it, "reference", "[A-Za-z0-9]{1,64}") }
+        addLiteral(key.takeLast(4), "suffix", "[0-9]{4}", Failure.SUFFIX_NOT_UNIQUE)
+        val merchant = reviewed.merchant?.takeIf { it.isNotBlank() } ?: fail(Failure.MERCHANT_NOT_UNIQUE)
+        addLiteral(merchant, "merchant", ".{1,120}?", Failure.MERCHANT_NOT_UNIQUE)
+        // Formats without a written date are learned with the SMS receipt instant instead of failing.
+        val dateFormat: String
+        if (reviewed.precision == Precision.SMS_RECEIVED) {
+            dateFormat = ""
+        } else {
+            val date = DateEvidence.find(s, reviewed.occurredAt, zone) ?: fail(Failure.DATE_NOT_FOUND)
+            dateFormat = date.second
+            addLiteral(date.first, "date", requireNotNull(DateEvidence.formats[date.second]), Failure.DATE_NOT_FOUND)
+        }
+        reviewed.reference?.let { addLiteral(it, "reference", "[A-Za-z0-9]{1,64}", Failure.REFERENCE_NOT_UNIQUE) }
         val sorted = slots.sortedBy { it.start }
-        require(sorted.zipWithNext().none { (a,b) -> a.end > b.start })
+        if (sorted.zipWithNext().any { (left, right) -> left.end > right.start }) fail(Failure.OVERLAPPING_FIELDS)
         // The source bank must remain fixed outside variable merchant/account/date fields.
-        require(Regex(Regex.escape(key.substringBefore(':')),RegexOption.IGNORE_CASE).findAll(s).any { bank ->
+        if (Regex(Regex.escape(key.substringBefore(':')),RegexOption.IGNORE_CASE).findAll(s).none { bank ->
             sorted.none { slot -> bank.range.first < slot.end && bank.range.last >= slot.start }
-        })
+        }) fail(Failure.BANK_IN_VARIABLE_FIELD)
         // Only application-generated bounded slots are allowed. No model-supplied regex or code executes.
         fun literals(text: String): Pair<String,String> {
             val tokens = Regex("https?://\\S+|[0-9][0-9,.]*").findAll(text).toList()
@@ -146,22 +194,33 @@ object TemplateLearning {
             val l = literals(s.substring(at, slot.start)); pattern.append(l.first); example.append(l.second)
             pattern.append("(?<${slot.name}>${slot.pattern})"); example.append("{${slot.name}}"); at = slot.end
         }
-        val tail = literals(s.substring(at)); pattern.append(tail.first).append('$'); example.append(tail.second)
-        val spec = TemplateSpec(pattern.toString(), example.toString(), key.substringBefore(':'), key.split(':')[1], date.second, reviewed.kind)
-        val roundTrip = requireNotNull(apply(spec, body, zone))
-        require(sameAmount(roundTrip.amount, reviewed.amount) && roundTrip.accountKey == reviewed.accountKey && roundTrip.occurredAt == reviewed.occurredAt && roundTrip.merchant == reviewed.merchant)
-        spec
-    }.getOrNull()
-    fun apply(spec: TemplateSpec, body: String, zone: ZoneId = ZoneId.systemDefault()): Transaction? = runCatching {
+        // No end anchor: appended footers/offers after the learned tail must not break matching.
+        // Declined/failed variants are still blocked by the ignored() check in apply().
+        val tail = literals(s.substring(at)); pattern.append(tail.first); example.append(tail.second)
+        val spec = TemplateSpec(pattern.toString(), example.toString(), key.substringBefore(':'), key.split(':')[1], dateFormat, reviewed.kind)
+        val receivedMillis = if (dateFormat.isBlank()) Instant.parse(reviewed.occurredAt).toEpochMilli() else 0L
+        val roundTrip = apply(spec, body, zone, receivedMillis) ?: fail(Failure.ROUND_TRIP_MISMATCH)
+        if (!(sameAmount(roundTrip.amount, reviewed.amount) && roundTrip.accountKey == reviewed.accountKey && roundTrip.occurredAt == reviewed.occurredAt && roundTrip.merchant == reviewed.merchant)) fail(Failure.ROUND_TRIP_MISMATCH)
+        Compilation(spec, null)
+    } catch (e: FailureException) {
+        Compilation(null, e.failure)
+    } catch (_: Exception) {
+        Compilation(null, Failure.ROUND_TRIP_MISMATCH)
+    }
+    fun apply(spec: TemplateSpec, body: String, zone: ZoneId = ZoneId.systemDefault(), receivedMillis: Long = System.currentTimeMillis()): Transaction? = runCatching {
         val s = FinancialMessages.normalize(body)
         require(s.length <= 2000)
+        require(!FinancialMessages.ignored(s))
         require(s.contains(spec.bank,ignoreCase = true))
-        val m = Regex(spec.expression, RegexOption.IGNORE_CASE).matchEntire(s) ?: return null
+        val m = Regex(spec.expression, RegexOption.IGNORE_CASE).find(s) ?: return null
+        require(m.range.first == 0)
         val value = m.groups["amount"]!!.value.replace(",", "").toBigDecimal()
         require(value.signum() > 0 && value.scale() <= 2)
         Transaction(spec.kind, value.toPlainString(), accountKey = "${spec.bank}:${spec.accountType}:${m.groups["suffix"]!!.value}",
-            merchant = m.groups["merchant"]!!.value, occurredAt = DateEvidence.parse(m.groups["date"]!!.value, spec.dateFormat, zone),
-            precision = DateEvidence.precision(spec.dateFormat), reference = runCatching { m.groups["reference"]?.value }.getOrNull(),
+            merchant = m.groups["merchant"]!!.value,
+            occurredAt = if (spec.dateFormat.isBlank()) Instant.ofEpochMilli(receivedMillis).toString() else DateEvidence.parse(m.groups["date"]!!.value, spec.dateFormat, zone),
+            precision = if (spec.dateFormat.isBlank()) Precision.SMS_RECEIVED else DateEvidence.precision(spec.dateFormat),
+            reference = runCatching { m.groups["reference"]?.value }.getOrNull(),
             parserVersion = 2, reviewReason = "Recognized from reviewed learned template")
     }.getOrNull()
 }

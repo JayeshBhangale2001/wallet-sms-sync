@@ -218,6 +218,22 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+    val exportWabiJson = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri != null) task {
+            val built = WabiExporter.build(app.db)
+            val output = requireNotNull(app.contentResolver.openOutputStream(uri, "wt")) { "Could not open the export file for writing" }
+            output.use { it.write(built.toJson().toByteArray(Charsets.UTF_8)) }
+            "Wabi budget export saved: ${built.transactions.size} transaction(s), ${built.skipped.size} skipped"
+        }
+    }
+    val exportWabiCsv = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
+        if (uri != null) task {
+            val built = WabiExporter.build(app.db)
+            val output = requireNotNull(app.contentResolver.openOutputStream(uri, "wt")) { "Could not open the export file for writing" }
+            output.use { it.write(built.toCsv().toByteArray(Charsets.UTF_8)) }
+            "Wabi budget export saved: ${built.transactions.size} transaction(s), ${built.skipped.size} skipped"
+        }
+    }
     LaunchedEffect(Unit) { withContext(Dispatchers.IO) { load() } }
     Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("Connect once. Parse on your phone.", fontSize = 20.sp, fontWeight = FontWeight.Bold)
@@ -252,6 +268,17 @@ class MainActivity : ComponentActivity() {
             OutlinedButton(enabled = !busy && backupPassphrase.length >= 12, onClick = {
                 restoreBackup.launch(arrayOf("application/octet-stream"))
             }) { Text("Restore backup") }
+        }
+        HorizontalDivider()
+        Text("Wabi budget export", fontWeight = FontWeight.Bold)
+        Text("Export approved (queued or synced) transactions as JSON or CSV for the Monthly Budget thread. No raw SMS, tokens or full account numbers are included.", fontSize = 12.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(enabled = !busy, onClick = {
+                exportWabiJson.launch("wabi-budget-${LocalDate.now()}.json")
+            }) { Text("Export JSON") }
+            OutlinedButton(enabled = !busy, onClick = {
+                exportWabiCsv.launch("wabi-budget-${LocalDate.now()}.csv")
+            }) { Text("Export CSV") }
         }
         HorizontalDivider()
         Text("Account mapping", fontWeight = FontWeight.Bold)
@@ -391,11 +418,11 @@ class MainActivity : ComponentActivity() {
             Text("Reviewed patterns can be reused. Clear amounts on confirmed accounts can sync directly; repayments and transfers require review.", fontSize = 12.sp)
             Button(enabled = editable && submitted == null, onClick = { task {
                 app.repository.setSmsTitle(e.id,smsTitle)
-                app.repository.approve(e.id, parsed.copy(kind = kind, amount = amount.trim(), merchant = merchant.trim().takeIf { it.isNotEmpty() }, accountKey = accountKey.takeIf { it.isNotEmpty() },
+                val learnedNote = app.repository.approve(e.id, parsed.copy(kind = kind, amount = amount.trim(), merchant = merchant.trim().takeIf { it.isNotEmpty() }, accountKey = accountKey.takeIf { it.isNotEmpty() },
                     occurredAt = Instant.parse(date.trim()).toString(), precision = if (date != parsed.occurredAt) Precision.SECOND else parsed.precision),
                     source, target.takeIf { kind == Kind.TRANSFER }, category.takeIf { it.isNotEmpty() && kind != Kind.TRANSFER }, link.takeIf { it.isNotEmpty() && kind == Kind.TRANSFER },
                     remember = rememberCorrections, rememberCategory = rememberCategory, rememberCounterparty = rememberCounterparty)
-                "Approved and queued for Wallet${if(rememberCorrections) "; confirmed mappings and learnable format remembered" else ""}"
+                "Approved and queued for Wallet${if(rememberCorrections) "; confirmed mappings and learnable format remembered" else ""}$learnedNote"
             } }) { Text("Approve & send to Wallet") }
             TextButton(enabled = editable, onClick = { task { app.repository.ignore(e.id); "Transaction ignored" } }) { Text("Ignore transaction") }
         }
