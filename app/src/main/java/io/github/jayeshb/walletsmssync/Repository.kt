@@ -54,9 +54,9 @@ internal suspend fun recoverSmsRows(rows: Cursor, evidence: List<SmsEvidence>): 
 class Repository(private val context: Context, val db: AppDatabase, val settings: Settings, private val enqueue: (Context) -> Unit = { SyncWorker.schedule(it) }) {
     val store = db.store()
     private val parser = SmsParser()
-    private suspend fun learnedMatches(body: String): List<Transaction> =
+    private suspend fun learnedMatches(body: String, receivedMillis: Long): List<Transaction> =
         store.templates().filter { it.enabled }.mapNotNull { row ->
-            runCatching { TemplateLearning.apply(Json.gson.fromJson(row.spec, TemplateSpec::class.java), body) }.getOrNull()
+            runCatching { TemplateLearning.apply(Json.gson.fromJson(row.spec, TemplateSpec::class.java), body, receivedMillis = receivedMillis) }.getOrNull()
         }
     internal suspend fun transferAccounts() = TransferAccounts(store.mappings(), store.catalog("accounts"))
     private suspend fun merchantCategory(merchant: String?, categories: List<Catalog>, body: String? = null): String? =
@@ -98,7 +98,7 @@ class Repository(private val context: Context, val db: AppDatabase, val settings
     }
     suspend fun candidate(body: String, received: Long, source: String, sender: String? = null, sent: Long = received,
         matcher: SmsRuleMatcher? = null): SmsCandidate? {
-        val parsed = (matcher ?: smsMatcher()).parse(body, received) ?: if (FinancialMessages.eligible(body)) Transaction(Kind.UNKNOWN, null, accountKey = null,
+        val parsed = (matcher ?: smsMatcher()).parse(body, received) ?: if (FinancialMessages.capturable(body)) Transaction(Kind.UNKNOWN, null, accountKey = null,
             merchant = null, occurredAt = Instant.ofEpochMilli(received).toString(), precision = Precision.SMS_RECEIVED,
             reviewReason = "Unfamiliar financial SMS format") else return null
         return SmsCandidate(source, received, fingerprint(parsed, parser.normalize(body), received), parsed, body, SmsTitles.create(sender,body,settings.noteTitleMode), sent)
@@ -110,7 +110,7 @@ class Repository(private val context: Context, val db: AppDatabase, val settings
     suspend fun ingest(c: SmsCandidate, historical: Boolean): Boolean {
         val body = c.body
         if (knownEvidence(c)) return false
-        val matching = body?.let { learnedMatches(it) }.orEmpty()
+        val matching = body?.let { learnedMatches(it, c.received) }.orEmpty()
         val learned = matching.singleOrNull()
         // Conflicting learned formats never select a winner silently.
         val customConflict = c.transaction.reviewReason == "Conflicting custom parsing rules"
@@ -181,13 +181,18 @@ class Repository(private val context: Context, val db: AppDatabase, val settings
         }
     }
     suspend fun approve(id: String, t: Transaction, source: String, target: String?, category: String?, link: String?,
-        remember: Boolean = false, rememberCategory: Boolean = remember, rememberCounterparty: Boolean = false) {
+        remember: Boolean = false, rememberCategory: Boolean = remember, rememberCounterparty: Boolean = false): String {
         WalletPayload.create(t, source, target, category, id) // validates before touching the queue
         require(Instant.parse(t.occurredAt).isBefore(Instant.now().plusSeconds(86400))) { "Date is too far in the future" }
         val accounts = store.catalog("accounts")
         require(accounts.any { it.id == source && it.currency == t.currency }) { "Select a current ${t.currency} source account" }
         if (t.kind == Kind.TRANSFER) require(accounts.any { it.id == target && it.currency == t.currency }) { "Select a current same-currency target account" }
         if (!category.isNullOrBlank()) require(store.catalog("categories").any { it.id == category }) { "Refresh and select a valid category" }
+        // Items captured before evidence storage (or after a reinstall) may have no stored SMS body;
+        // recover it from the inbox so template learning is not silently skipped.
+        val recoveredSms = if (remember && store.evidence(id)?.bodyCipher == null)
+            store.get(id)?.let { (originalSms(it) as? OriginalSms.Found)?.body } else null
+        var learnedNote = ""
         db.withTransaction {
             val e = store.get(id) ?: error("Transaction missing")
             require(e.status == "REVIEW") { "Only review items can be approved" }
@@ -246,8 +251,9 @@ class Repository(private val context: Context, val db: AppDatabase, val settings
                         other.accountKey?.let { store.mapping(AccountMapping(it, if (other.isOutgoing()) source else requireNotNull(target))) }
                     }
                 }
-                val sms = evidence?.bodyCipher?.let { settings.openEvidence(it) }
-                val spec = sms?.let { TemplateLearning.compile(it, t) }
+                val sms = evidence?.bodyCipher?.let { settings.openEvidence(it) } ?: recoveredSms
+                val compilation = sms?.let { TemplateLearning.compileDetailed(it, t) }
+                val spec = compilation?.spec
                 if (spec != null) {
                     templateId = hash(spec.expression)
                     val old = store.templates().find { it.id == templateId }
@@ -255,6 +261,11 @@ class Repository(private val context: Context, val db: AppDatabase, val settings
                     val sameKind = old?.let { Json.gson.fromJson(it.spec, TemplateSpec::class.java).kind == spec.kind } ?: true
                     store.template(LearnedTemplate(templateId, Json.gson.toJson(spec), spec.example, enabled = sameKind,
                         confirmations = (old?.confirmations ?: 0) + 1))
+                    learnedNote = "; learned template saved"
+                } else if (sms != null) {
+                    learnedNote = "; no reusable template learned safely (${compilation?.failure?.label ?: "unknown reason"})"
+                } else {
+                    learnedNote = "; no original SMS available to learn a template from"
                 }
             }
             store.decision(LearningDecision(id, evidence?.baseline ?: e.parsed, Json.gson.toJson(mapOf("transaction" to t, "sourceAccountId" to source,
@@ -264,6 +275,7 @@ class Repository(private val context: Context, val db: AppDatabase, val settings
         ReviewNotifications.cancelPayment(context, id)
         link?.let { ReviewNotifications.cancelPayment(context, it) }
         enqueue(context)
+        return learnedNote
     }
     suspend fun linkExistingTransfer(id: String) {
         db.withTransaction {
@@ -338,7 +350,7 @@ class Repository(private val context: Context, val db: AppDatabase, val settings
                 continue
             }
             val baseline = matcher.parse(body, evidence.received) ?: Json.decode(evidence.baseline)
-            val local = if (baseline.kind == Kind.UNKNOWN) learnedMatches(body).singleOrNull() ?: baseline else baseline
+            val local = if (baseline.kind == Kind.UNKNOWN) learnedMatches(body, evidence.received).singleOrNull() ?: baseline else baseline
             val ownedRoute = mappings.route(local)
             val parsed = if (local.reference != null && ownedRoute.from != null && ownedRoute.to != null && ownedRoute.from != ownedRoute.to)
                 local.copy(kind = Kind.TRANSFER, reviewReason = "Confirm transfer between owned accounts") else local

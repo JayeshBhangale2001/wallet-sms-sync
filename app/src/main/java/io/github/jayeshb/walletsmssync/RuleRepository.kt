@@ -13,9 +13,9 @@ internal fun categoryFor(
     val message = body?.let(FinancialMessages::merchantKey)
     val learned = remembered.filter { FinancialMessages.merchantKey(it.merchant) == key && it.categoryId in active }
     val eligible = custom.filter { it.enabled && it.categoryId in active }
-    return eligible.firstOrNull { it.type == "MERCHANT" && it.value == key }?.categoryId
+    return eligible.firstOrNull { it.type == "MERCHANT" && FinancialMessages.merchantKey(it.value) == key }?.categoryId
         ?: learned.filter { it.origin == "USER" }.map { it.categoryId }.distinct().singleOrNull()
-        ?: eligible.firstOrNull { it.type == "SMS" && message?.contains(it.value) == true }?.categoryId
+        ?: eligible.firstOrNull { it.type == "SMS" && message?.contains(FinancialMessages.merchantKey(it.value)) == true }?.categoryId
         ?: learned.filter { it.origin == "AI" }.map { it.categoryId }.distinct().singleOrNull()
 }
 

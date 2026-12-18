@@ -39,7 +39,8 @@ class LearningRepositoryTest {
             repo.analyse(unknown.id,SuggestionEngine { output.replace("ABC123456","ABC654321") })
             assertEquals("REVIEW",db.store().get(unknown.id)!!.status) // Extracting the account key does not confirm ownership.
             db.store().mapping(AccountMapping("ACME:ACCOUNT:9012","a"))
-            repo.analyse(unknown.id,SuggestionEngine { output.replace("ABC123456","ABC654321").replace("123.45","9000.00") })
+            try { repo.analyse(unknown.id,SuggestionEngine { output.replace("ABC123456","ABC654321").replace("123.45","9000.00") }); fail("Balance amount accepted as transaction amount") }
+            catch (_: IllegalArgumentException) { }
             assertEquals("REVIEW",db.store().get(unknown.id)!!.status) // Balance appears in SMS but is not the debit amount.
         } finally { db.close(); settings.aiEnabled = false; settings.automatic = false }
     }
@@ -153,5 +154,99 @@ class LearningRepositoryTest {
             assertEquals("Food",db.store().catalog("categories").single().name)
             assertTrue(db.store().templates().isEmpty())
         } finally { db.close(); context.deleteDatabase(filename) }
+    }
+
+    @Test fun unknownFormatIsCapturedToReviewButOtpAndBalanceOnlyAreDropped() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context,AppDatabase::class.java).build()
+        val settings = Settings(context,"capture-test"); settings.aiEnabled = false; settings.automatic = false
+        try {
+            val repo = Repository(context,db,settings,enqueue = {})
+            val unknownBody = "ACME Bank Purchase Alert: Rs.500.00 at DEMO SHOP using card ending 9012 on 06/11/2026."
+            val candidate = repo.candidate(unknownBody,1780000000000,"synthetic-unknown")
+            assertNotNull(candidate)
+            assertEquals(Kind.UNKNOWN,candidate!!.transaction.kind)
+            assertTrue(repo.ingest(candidate,false))
+            val row = db.store().entries().single()
+            assertEquals("REVIEW",row.status)
+            assertEquals(Kind.UNKNOWN,Json.decode(row.parsed).kind)
+            assertNotNull(db.store().evidence(row.id)!!.bodyCipher) // original kept for review and learning
+            assertNull(repo.candidate("ACME OTP 123456 for payment Rs.500 at DEMO SHOP",1780000001000,"synthetic-otp"))
+            assertNull(repo.candidate("Your balance is Rs.9,000.00 at ACME Bank",1780000002000,"synthetic-balance"))
+            assertNull(repo.candidate("Hello from the bank",1780000003000,"synthetic-greeting"))
+        } finally { db.close() }
+    }
+    @Test fun dateLessCorrectionLearnsTemplateAndNextSmsParsesLocally() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context,AppDatabase::class.java).build()
+        val settings = Settings(context,"dateless-learning-test"); settings.aiEnabled = false; settings.automatic = false
+        try {
+            val repo = Repository(context,db,settings,enqueue = {})
+            db.store().catalog(listOf(Catalog("a","accounts","ACME Savings"),Catalog("food","categories","Food")))
+            val received1 = 1780000000000L
+            val body1 = "ACME Bank: Rs.250.00 spent at DEMO SHOP on card 9012. Ref ABC123456."
+            repo.ingest(repo.candidate(body1,received1,"synthetic-dateless-1")!!,false)
+            val first = db.store().entries().single()
+            assertEquals(Kind.UNKNOWN,Json.decode(first.parsed).kind)
+            val reviewed = Transaction(Kind.EXPENSE,"250.00",accountKey="ACME:CARD:9012",merchant="DEMO SHOP",
+                occurredAt=java.time.Instant.ofEpochMilli(received1).toString(),precision=Precision.SMS_RECEIVED,reference="ABC123456")
+            val note = repo.approve(first.id,reviewed,"a",null,"food",null,remember = true)
+            assertTrue(note.contains("learned template saved"))
+            assertEquals("QUEUED",db.store().get(first.id)!!.status)
+            assertEquals(1,db.store().templates().size); assertTrue(db.store().templates().single().enabled)
+            assertEquals("food",db.store().merchantRules().single().categoryId)
+            val body2 = body1.replace("250.00","310.50").replace("ABC123456","DEF654321")
+            repo.ingest(repo.candidate(body2,received1 + 60000,"synthetic-dateless-2")!!,false)
+            val second = db.store().entries().first { it.id != first.id }
+            val parsed2 = Json.decode(second.parsed)
+            assertEquals(Kind.EXPENSE,parsed2.kind); assertEquals("310.50",parsed2.amount)
+            assertEquals("food",second.categoryId) // merchant category reused without another prompt
+            assertEquals("NONE",db.store().evidence(second.id)!!.state) // parsed locally by the learned template
+        } finally { db.close() }
+    }
+    @Test fun learnedTransferTemplateStillStaysInReview() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context,AppDatabase::class.java).build()
+        val settings = Settings(context,"transfer-learning-test"); settings.aiEnabled = false; settings.automatic = true
+        try {
+            val repo = Repository(context,db,settings,enqueue = {})
+            db.store().catalog(listOf(Catalog("a","accounts","ACME Savings"),Catalog("b","accounts","Other account"),Catalog("food","categories","Food")))
+            db.store().mapping(AccountMapping("ACME:ACCOUNT:9012","a"))
+            val zone = ZoneId.systemDefault()
+            val reviewedTransfer = Transaction(Kind.TRANSFER,"123.45",accountKey="ACME:ACCOUNT:9012",merchant="DEMO SHOP",
+                occurredAt=DateEvidence.parse("06/11/2026","dd/MM/uuuu",zone),precision=Precision.DATE,reference="ABC123456")
+            val spec = TemplateLearning.compile(sms,reviewedTransfer,zone)!!
+            db.store().template(LearnedTemplate("transfer-test",Json.gson.toJson(spec),spec.example,enabled = true))
+            val body2 = sms.replace("123.45","222.00").replace("ABC123456","ZZZ111222")
+            repo.ingest(repo.candidate(body2,1780000001000,"synthetic-transfer")!!,false)
+            val row = db.store().entries().single()
+            assertEquals(Kind.TRANSFER,Json.decode(row.parsed).kind)
+            assertEquals("REVIEW",row.status) // transfers always need review/pair confirmation, even with automatic sync on
+        } finally { db.close(); settings.automatic = false }
+    }
+    @Test fun wabiExportIncludesOnlyApprovedRowsWithStableIds() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context,AppDatabase::class.java).build()
+        val settings = Settings(context,"wabi-export-test"); settings.aiEnabled = false; settings.automatic = false
+        try {
+            val repo = Repository(context,db,settings,enqueue = {})
+            db.store().catalog(listOf(Catalog("a","accounts","ACME Savings"),Catalog("food","categories","Food")))
+            val t = Transaction(Kind.EXPENSE,"250.75",accountKey="ACME:ACCOUNT:9012",merchant="Demo Shop",
+                occurredAt="2026-11-05T18:30:00Z",precision=Precision.DATE)
+            repo.ingest(SmsCandidate("fixture-wabi-a",1780000000000,"wabi-fp-a",t),false)
+            val approvedRow = db.store().entries().single()
+            repo.approve(approvedRow.id,t,"a",null,"food",null,remember = false)
+            repo.ingest(SmsCandidate("fixture-wabi-b",1780000001000,"wabi-fp-b",t.copy(amount = "10.00",merchant = "Pending Shop",reference = "PEND1")),true)
+            val result = WabiExporter.build(db,ZoneId.of("Asia/Kolkata"),java.time.Instant.parse("2026-12-18T00:00:00Z"))
+            assertEquals(1,result.transactions.size)
+            val row = result.transactions.single()
+            assertEquals("wss-wabi-fp-a",row.get("id").asString)
+            assertEquals("2026-11-06",row.get("date").asString)
+            assertEquals(25075L,row.get("amountMinor").asLong)
+            assertEquals("EXPENSE",row.get("kind").asString)
+            assertEquals("Food",row.get("category").asString)
+            assertEquals(listOf("STATUS_NOT_APPROVED"),result.skipped.map { it.reason })
+            assertFalse(result.toJson().contains("Pending Shop")) // unapproved rows never leave the phone
+        } finally { db.close() }
     }
 }

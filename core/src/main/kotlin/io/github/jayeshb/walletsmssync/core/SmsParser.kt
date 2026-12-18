@@ -93,9 +93,8 @@ class SmsParser(private val zone: ZoneId = ZoneId.systemDefault()) {
             }
         } catch (_: IllegalArgumentException) { /* malformed financial messages stay local for review */ }
         catch (_: java.time.DateTimeException) { }
-        // Do not collect unrelated texts or OTPs. Retain structured, incomplete financial candidates only.
-        if (regex("\\b(?:IDFC|HDFC)\\b").containsMatchIn(s) && regex("(?:INR|Rs\\.)\\s*\\d").containsMatchIn(s) &&
-            regex("\\b(?:spent|sent|payment|credited|debited|received|refund)\\b").containsMatchIn(s) && !regex("\\bOTP\\b").containsMatchIn(s))
+        // Any sender/format with transaction wording is retained for manual Review (amount stays null here).
+        if (FinancialMessages.capturable(s))
             return Transaction(Kind.UNKNOWN, null, accountKey = null, merchant = null,
                 occurredAt = Instant.ofEpochMilli(receivedMillis).toString(), precision = Precision.SMS_RECEIVED,
                 reviewReason = "Unsupported or malformed format; enter details manually")
